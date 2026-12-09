@@ -26,6 +26,7 @@ import torch
 
 from mobius._builder import build_from_module
 from mobius._configs import ArchitectureConfig, QuantizationConfig
+from mobius._flags import override_flags
 from mobius._registry import registry
 from mobius._testing import count_op_type, create_test_builder, create_test_input, make_config
 from mobius.components._rotary_embedding import initialize_rope
@@ -240,16 +241,20 @@ class TestHFConfigExtraction:
 
 
 class TestGlmMoeDsaGraphBuild:
-    def _build(self, **overrides):
+    def _build(self, *, opset29=True, execution_provider="onnx-standard", **overrides):
         config = _glm_config(**overrides)
         model = GlmMoeDsaCausalLMModel(config)
-        package = build_from_module(model, config, task="glm-moe-dsa")
+        with override_flags(experimental_opset29=opset29):
+            package = build_from_module(
+                model, config, task="glm-moe-dsa", execution_provider=execution_provider
+            )
         return config, package["model"]
 
-    def test_dsa_path_emits_one_index_share_per_hidden_layer_and_no_attention(self):
+    def test_dsa_path_gathers_selected_keys_and_values_without_dense_attention(self):
         config, onnx_model = self._build()
         graph = onnx_model.graph
-        assert count_op_type(graph, "IndexShare") == config.num_hidden_layers
+        assert count_op_type(graph, "GatherND") == 2 * config.num_hidden_layers
+        assert count_op_type(graph, "IndexShare") == 0
         assert count_op_type(graph, "Attention") == 0
         assert count_op_type(graph, "GroupQueryAttention") == 0
         assert count_op_type(graph, "MultiHeadAttention") == 0
@@ -291,7 +296,12 @@ class TestGlmMoeDsaGraphBuild:
         would otherwise only surface as a runtime dtype mismatch under a
         non-default dtype) is caught at graph-build time.
         """
-        config, onnx_model = self._build(dtype=ir.DataType.FLOAT16)
+        config, onnx_model = self._build(
+            dtype=ir.DataType.FLOAT16,
+            first_k_dense_replace=4,
+            opset29=False,
+            execution_provider="default",
+        )
         graph = onnx_model.graph
         index_share_nodes = [n for n in graph if n.op_type == "IndexShare"]
         assert len(index_share_nodes) == config.num_hidden_layers
@@ -328,14 +338,16 @@ class TestGlmMoeDsaGraphBuild:
         assert not any(".self_attn.indexer." in name for name in initializer_names)
         del config
 
-    def test_moe_layers_use_dense_expert_loop_without_quantization(self):
-        """Verify dense per-expert MoE path is used without quantization.
-
-        No quantization configured -> the (already-tested, unchanged)
-        DeepSeek dense per-expert MoE path, not QMoE.
-        """
-        _config, onnx_model = self._build()
+    def test_moe_layers_use_only_selected_experts_without_quantization(self):
+        config, onnx_model = self._build()
         assert count_op_type(onnx_model.graph, "QMoE") == 0
+        assert count_op_type(onnx_model.graph, "GroupedMatMul") == 3 * (
+            config.num_hidden_layers - config.first_k_dense_replace
+        )
+        assert not any(
+            node.op_type == "MatMul" and ".experts." in (node.name or "")
+            for node in onnx_model.graph
+        )
 
     def test_moe_layers_fuse_to_qmoe_when_quantized(self):
         """Verify quantized MoE layers fuse to a single QMoE node.
@@ -348,6 +360,7 @@ class TestGlmMoeDsaGraphBuild:
         *routed-expert* dense loop must disappear).
         """
         config, onnx_model = self._build(
+            execution_provider="cpu",
             first_k_dense_replace=0,
             quantization=QuantizationConfig(
                 bits=4, group_size=16, quant_method="gptq", sym=True
@@ -421,7 +434,10 @@ class TestPreprocessWeights:
             use_dsa=use_dsa,
         )
         model = GlmMoeDsaCausalLMModel(config)
-        graph = build_from_module(model, config, task="glm-moe-dsa")["model"].graph
+        with override_flags(experimental_opset29=True):
+            graph = build_from_module(
+                model, config, task="glm-moe-dsa", execution_provider="onnx-standard"
+            )["model"].graph
         state = {
             name: torch.zeros(tuple(int(d) for d in initializer.shape))
             for name, initializer in graph.initializers.items()
